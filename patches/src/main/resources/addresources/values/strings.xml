@@ -1820,6 +1820,11 @@ Video playback with AV1 may stutter or drop frames."</string>
             <string name="revanced_music_hide_video_ads_summary_on">Video ads are hidden</string>
             <string name="revanced_music_hide_video_ads_summary_off">Video ads are shown</string>
         </patch>
+        <patch id="misc.offline.enableOfflineDownloadsPatch">
+            <string name="revanced_music_enable_offline_downloads_title">Enable downloads</string>
+            <string name="revanced_music_enable_offline_downloads_summary_on">Download button downloads music directly</string>
+            <string name="revanced_music_enable_offline_downloads_summary_off">Download button shows default behavior</string>
+        </patch>
         <patch id="interaction.permanentrepeat.permanentRepeatPatch">
             <string name="revanced_music_play_permanent_repeat_title">Enable permanent repeat</string>
             <string name="revanced_music_play_permanent_repeat_summary_on">Permanent repeat is enabled</string>

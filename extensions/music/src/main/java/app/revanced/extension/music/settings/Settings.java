@@ -33,6 +33,9 @@ public class Settings extends YouTubeAndMusicSettings {
     public static final BooleanSetting CHANGE_MINIPLAYER_COLOR = new BooleanSetting("revanced_music_change_miniplayer_color", FALSE, true);
     public static final BooleanSetting PERMANENT_REPEAT = new BooleanSetting("revanced_music_play_permanent_repeat", FALSE, true);
 
+    // Offline
+    public static final BooleanSetting ENABLE_OFFLINE_DOWNLOADS = new BooleanSetting("revanced_music_enable_offline_downloads", TRUE, true);
+
     // Miscellaneous
     public static final EnumSetting<ClientType> SPOOF_VIDEO_STREAMS_CLIENT_TYPE = new EnumSetting<>("revanced_spoof_video_streams_client_type",
             ClientType.ANDROID_REEL, true, parent(SPOOF_VIDEO_STREAMS));
