@@ -135,10 +135,14 @@ public class Mp4MetadataWriter {
      * Embeds metadata into an M4A file.
      */
     public static void embedMetadata(File file, SongMetadata meta, String videoId) {
+        embedMetadata(file, meta, videoId, null);
+    }
+
+    public static void embedMetadata(File file, SongMetadata meta, String videoId, String extraThumbnailUrl) {
         try {
             Log.d(TAG, "Embedding metadata for: " + meta);
 
-            byte[] coverArt = downloadThumbnail(videoId);
+            byte[] coverArt = downloadThumbnail(videoId, extraThumbnailUrl);
             byte[] ilstData = buildIlstAtom(meta, coverArt);
             if (ilstData == null || ilstData.length == 0) return;
 
@@ -161,12 +165,25 @@ public class Mp4MetadataWriter {
         }
     }
 
-    private static byte[] downloadThumbnail(String videoId) {
-        String[] urls = {
-            "https://i.ytimg.com/vi/" + videoId + "/maxresdefault.jpg",
-            "https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg",
-            "https://i.ytimg.com/vi/" + videoId + "/sddefault.jpg",
-        };
+    public static byte[] downloadThumbnailPublic(String videoId) {
+        return downloadThumbnail(videoId, null);
+    }
+
+    private static byte[] downloadThumbnail(String videoId, String extraUrl) {
+        // Build URL list — try extra URL first (may be higher res from API),
+        // then standard YouTube thumbnails in descending quality.
+        java.util.List<String> urls = new java.util.ArrayList<>();
+        if (extraUrl != null && !extraUrl.isEmpty()) {
+            // If the API thumbnail URL supports size params, request max resolution.
+            if (extraUrl.contains("=w") || extraUrl.contains("=s")) {
+                urls.add(extraUrl.replaceAll("=w\\d+-h\\d+.*", "=w1200-h1200-l90-rj"));
+                urls.add(extraUrl.replaceAll("=s\\d+.*", "=s1200-rj"));
+            }
+            urls.add(extraUrl);
+        }
+        urls.add("https://i.ytimg.com/vi/" + videoId + "/maxresdefault.jpg");
+        urls.add("https://i.ytimg.com/vi/" + videoId + "/sddefault.jpg");
+        urls.add("https://i.ytimg.com/vi/" + videoId + "/hqdefault.jpg");
 
         for (String url : urls) {
             try {
@@ -278,6 +295,7 @@ public class Mp4MetadataWriter {
         if (moovPos < 0) return null;
 
         int moovSize = readInt(fileData, moovPos);
+        int mdatPos = findAtom(fileData, "mdat", 0);
 
         byte[] hdlr = buildHdlrAtom();
         byte[] metaContent = new byte[4 + hdlr.length + ilstAtom.length];
@@ -288,15 +306,91 @@ public class Mp4MetadataWriter {
 
         int insertPos = moovPos + moovSize;
         int newMoovSize = moovSize + udtaAtom.length;
+        int shift = udtaAtom.length;
 
-        byte[] result = new byte[fileData.length + udtaAtom.length];
+        byte[] result = new byte[fileData.length + shift];
         System.arraycopy(fileData, 0, result, 0, insertPos);
-        System.arraycopy(udtaAtom, 0, result, insertPos, udtaAtom.length);
-        System.arraycopy(fileData, insertPos, result, insertPos + udtaAtom.length,
+        System.arraycopy(udtaAtom, 0, result, insertPos, shift);
+        System.arraycopy(fileData, insertPos, result, insertPos + shift,
                 fileData.length - insertPos);
 
+        // Update moov size.
         ByteBuffer.wrap(result, moovPos, 4).putInt(newMoovSize);
+
+        // If moov is before mdat, our insert shifted all audio data offsets.
+        // Fix stco (32-bit) and co64 (64-bit) chunk offset tables inside moov.
+        if (mdatPos > moovPos) {
+            fixChunkOffsets(result, moovPos, newMoovSize, shift);
+        }
+
         return result;
+    }
+
+    /**
+     * Fixes stco and co64 atom offsets after data insertion shifts the mdat position.
+     */
+    private static void fixChunkOffsets(byte[] data, int moovPos, int moovSize, int shift) {
+        int searchEnd = moovPos + moovSize;
+
+        // Fix all stco atoms (32-bit offsets).
+        int pos = moovPos + 8;
+        while (pos < searchEnd - 8) {
+            int atomSize = readInt(data, pos);
+            if (atomSize < 8 || pos + atomSize > searchEnd) break;
+
+            if (data[pos + 4] == 's' && data[pos + 5] == 't' &&
+                data[pos + 6] == 'c' && data[pos + 7] == 'o') {
+                // stco: 8 header + 4 version/flags + 4 entry count + 4*N offsets
+                int entryCount = readInt(data, pos + 12);
+                for (int i = 0; i < entryCount; i++) {
+                    int offsetPos = pos + 16 + (i * 4);
+                    if (offsetPos + 4 > searchEnd) break;
+                    int oldOffset = readInt(data, offsetPos);
+                    ByteBuffer.wrap(data, offsetPos, 4).putInt(oldOffset + shift);
+                }
+                Log.d(TAG, "Fixed stco: " + entryCount + " entries shifted by " + shift);
+            }
+
+            if (data[pos + 4] == 'c' && data[pos + 5] == 'o' &&
+                data[pos + 6] == '6' && data[pos + 7] == '4') {
+                // co64: 8 header + 4 version/flags + 4 entry count + 8*N offsets
+                int entryCount = readInt(data, pos + 12);
+                for (int i = 0; i < entryCount; i++) {
+                    int offsetPos = pos + 16 + (i * 8);
+                    if (offsetPos + 8 > searchEnd) break;
+                    long oldOffset = readLong(data, offsetPos);
+                    ByteBuffer.wrap(data, offsetPos, 8).putLong(oldOffset + shift);
+                }
+                Log.d(TAG, "Fixed co64: " + entryCount + " entries shifted by " + shift);
+            }
+
+            // Navigate into container atoms to find nested stco/co64.
+            if (isContainerAtom(data, pos)) {
+                pos += 8; // Enter container
+            } else {
+                pos += atomSize; // Skip leaf atom
+            }
+        }
+    }
+
+    private static boolean isContainerAtom(byte[] data, int pos) {
+        // Common container atoms that contain other atoms.
+        String[] containers = {"moov", "trak", "mdia", "minf", "stbl", "udta", "meta", "dinf"};
+        for (String name : containers) {
+            byte[] b = name.getBytes(StandardCharsets.US_ASCII);
+            if (data[pos + 4] == b[0] && data[pos + 5] == b[1] &&
+                data[pos + 6] == b[2] && data[pos + 7] == b[3]) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    private static long readLong(byte[] data, int offset) {
+        return ((long)(data[offset] & 0xFF) << 56) | ((long)(data[offset+1] & 0xFF) << 48) |
+               ((long)(data[offset+2] & 0xFF) << 40) | ((long)(data[offset+3] & 0xFF) << 32) |
+               ((long)(data[offset+4] & 0xFF) << 24) | ((long)(data[offset+5] & 0xFF) << 16) |
+               ((long)(data[offset+6] & 0xFF) << 8)  | ((long)(data[offset+7] & 0xFF));
     }
 
     private static byte[] buildHdlrAtom() {
@@ -347,14 +441,16 @@ public class Mp4MetadataWriter {
             Bitmap cropped = Bitmap.createBitmap(bmp, x, y, size, size);
             if (cropped != bmp) bmp.recycle();
 
-            if (size > 500) {
-                Bitmap scaled = Bitmap.createScaledBitmap(cropped, 500, 500, true);
+            // Keep high resolution for multi-screen support (now playing, lock screen, notification).
+            // Cap at 1200x1200 to balance quality vs file size.
+            if (size > 1200) {
+                Bitmap scaled = Bitmap.createScaledBitmap(cropped, 1200, 1200, true);
                 cropped.recycle();
                 cropped = scaled;
             }
 
             ByteArrayOutputStream out = new ByteArrayOutputStream();
-            cropped.compress(Bitmap.CompressFormat.JPEG, 90, out);
+            cropped.compress(Bitmap.CompressFormat.JPEG, 95, out);
             cropped.recycle();
             return out.toByteArray();
         } catch (Exception e) {

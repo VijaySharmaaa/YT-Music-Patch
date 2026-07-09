@@ -1822,8 +1822,9 @@ Video playback with AV1 may stutter or drop frames."</string>
         </patch>
         <patch id="misc.offline.enableOfflineDownloadsPatch">
             <string name="revanced_music_enable_offline_downloads_title">Enable downloads</string>
-            <string name="revanced_music_enable_offline_downloads_summary_on">Download button downloads music directly</string>
-            <string name="revanced_music_enable_offline_downloads_summary_off">Download button shows default behavior</string>
+            <string name="revanced_music_enable_offline_downloads_summary_on">Sharing a song or playlist also downloads it</string>
+            <string name="revanced_music_enable_offline_downloads_summary_off">Sharing works normally without downloading</string>
+            <string name="revanced_music_download_quality_title">Download quality</string>
         </patch>
         <patch id="interaction.permanentrepeat.permanentRepeatPatch">
             <string name="revanced_music_play_permanent_repeat_title">Enable permanent repeat</string>

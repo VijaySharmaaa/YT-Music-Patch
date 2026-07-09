@@ -22,6 +22,7 @@ import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 import org.json.JSONArray;
 
+import app.revanced.extension.music.settings.Settings;
 import app.revanced.extension.shared.Utils;
 import app.revanced.extension.shared.spoof.ClientType;
 
@@ -35,42 +36,67 @@ public class MusicDownloadManager {
     private static volatile String lastFetchedArtist = null;
     private static volatile String lastFetchedDescription = null;
     private static volatile String lastFetchedPlaylistName = null;
+    private static volatile String lastDownloadedFormat = "m4a";
+    private static volatile String lastFetchedThumbnailUrl = null;
+
+    // Download queue — ensures one download at a time.
+    private static final java.util.concurrent.LinkedBlockingQueue<Runnable> downloadQueue =
+            new java.util.concurrent.LinkedBlockingQueue<>();
+    private static volatile boolean isDownloading = false;
+    private static final Object queueLock = new Object();
     private static final String CHANNEL_ID = "revanced_download";
     private static final int NOTIF_ID = 9001;
-    private static int playlistNotifId = 9002;
+    private static final int PAUSE_NOTIF_ID = 9099;
+    private static int nextPlaylistNotifId = 9002;
 
     public static void downloadSong(String videoId, String title) {
-        new Thread(() -> {
+        addToPersistedQueue("song", videoId, title);
+        enqueue(() -> {
+            removeFromPersistedQueue(videoId);
             try {
                 Log.d(TAG, "Starting download for videoId: " + videoId);
                 Context context = Utils.getContext();
                 if (context == null) return;
 
-                String displayName = title != null ? title : videoId;
-                showNotification(context, NOTIF_ID, "Downloading", displayName, 0, true);
+                showNotification(context, NOTIF_ID, "Downloading", title != null ? title : "Fetching...", 0, true);
                 downloadSongInternal(context, videoId, title);
-                showNotification(context, NOTIF_ID, "Download complete", displayName, 100, false);
+                String displayName = title != null ? title : (lastFetchedTitle != null ? lastFetchedTitle : videoId);
+                cancelNotification(context, NOTIF_ID);
+                showNotification(context, NOTIF_ID + 100, "Download complete ✓", displayName, 100, false);
                 Log.d(TAG, "Download complete for: " + videoId);
             } catch (Exception e) {
                 Log.e(TAG, "Download error", e);
                 Context ctx = Utils.getContext();
                 if (ctx != null) {
-                    showNotification(ctx, NOTIF_ID, "Download failed", e.getMessage(), -1, false);
+                    if (isNetworkError(e)) {
+                        // Save state for resume.
+                        DownloadState state = new DownloadState();
+                        state.isSingleSong = true;
+                        state.videoIds.add(videoId);
+                        state.playlistName = title;
+                        state.save();
+                        pauseForNetwork(ctx, title != null ? title : "Song");
+                    } else {
+                        showNotification(ctx, NOTIF_ID, "Download failed", e.getMessage(), -1, false);
+                    }
                 }
             }
-        }).start();
+        });
     }
 
     /**
      * Downloads all songs in a playlist.
      */
     public static void downloadPlaylist(String playlistId, String playlistName) {
-        new Thread(() -> {
+        addToPersistedQueue("playlist", playlistId, playlistName);
+        enqueue(() -> {
+            removeFromPersistedQueue(playlistId);
+            final int playlistNotifId = nextPlaylistNotifId++;
             try {
                 Context context = Utils.getContext();
                 if (context == null) return;
 
-                Log.d(TAG, "Fetching playlist: " + playlistId);
+                Log.d(TAG, "Fetching playlist: " + playlistId + " notifId: " + playlistNotifId);
                 showToast(context, "Fetching playlist songs...");
 
                 java.util.List<String[]> songs = fetchPlaylistSongs(playlistId);
@@ -79,70 +105,253 @@ public class MusicDownloadManager {
                     return;
                 }
 
+                // Resolve playlist name.
+                String plName = playlistName != null ? playlistName
+                        : (lastFetchedPlaylistName != null ? lastFetchedPlaylistName : "Downloaded Songs");
+
                 int totalSongs = songs.size();
-                java.util.List<File> playlistDownloadedFiles = new java.util.ArrayList<>();
-                showNotification(context, playlistNotifId, "Playlist download",
+                Log.d(TAG, "Playlist '" + plName + "' has " + totalSongs + " songs");
+
+                // Step 1: Create playlist FIRST (empty).
+                Log.d(TAG, "Creating empty playlist: " + plName);
+                java.util.List<File> emptyList = new java.util.ArrayList<>();
+                SideloadedPlaylistCreator.createPlaylist(context, plName, emptyList);
+                showNotification(context, playlistNotifId, plName,
                         "0/" + totalSongs + " songs", 0, true);
-                Log.d(TAG, "Playlist has " + totalSongs + " songs");
 
+                // Step 2: Save download state for resume support.
+                DownloadState state = new DownloadState();
+                state.playlistId = playlistId;
+                state.playlistName = plName;
+                state.quality = Settings.DOWNLOAD_QUALITY.get();
+                for (String[] song : songs) state.videoIds.add(song[0]);
+                state.save();
+
+                // Step 3: Generate grid thumbnail from first 4 songs.
+                Log.d(TAG, "Generating grid thumbnail for " + plName);
+                java.util.List<String> videoIdsForGrid = new java.util.ArrayList<>();
+                for (String[] song : songs) {
+                    videoIdsForGrid.add(song[0]);
+                    if (videoIdsForGrid.size() >= 4) break;
+                }
+                PlaylistThumbnailGrid.generateGridThumbnail(videoIdsForGrid, plName);
+
+                // Step 4: Download each song and add to playlist as it completes.
+                java.util.List<File> downloadedFiles = new java.util.ArrayList<>();
+                int failCount = 0;
                 for (int i = 0; i < songs.size(); i++) {
-                    String[] song = songs.get(i);
-                    String videoId = song[0];
-                    String songTitle = song[1];
-                    Log.d(TAG, "Playlist song " + (i + 1) + "/" + songs.size() + ": " + songTitle);
+                    String videoId = songs.get(i)[0];
+                    String songTitle = songs.get(i)[1];
 
-                    // Check if already downloaded.
-                    File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(
-                            android.os.Environment.DIRECTORY_MUSIC), "ReVancedMusic");
-                    String fileName = (songTitle != null ? sanitize(songTitle) : videoId) + ".m4a";
-                    File outFile = new File(dir, fileName);
-                    if (outFile.exists()) {
-                        Log.d(TAG, "Already downloaded: " + fileName);
+                    if (state.completedIds.contains(videoId)) {
+                        Log.d(TAG, "Already completed: " + videoId);
                         continue;
                     }
 
                     try {
                         File downloaded = downloadSongInternal(context, videoId, songTitle);
-                        if (downloaded != null) playlistDownloadedFiles.add(downloaded);
-                        cancelNotification(context, NOTIF_ID); // Clear per-song notification.
-                        // Use fetched title if we didn't have one from the playlist response.
+                        if (downloaded != null) {
+                            downloadedFiles.add(downloaded);
+                            java.util.List<File> single = new java.util.ArrayList<>();
+                            single.add(downloaded);
+                            SideloadedPlaylistCreator.addTracksToPlaylist(context, plName, single);
+                        }
+                        cancelNotification(context, NOTIF_ID);
+
+                        state.markCompleted(videoId);
+
                         String displayTitle = songTitle != null ? songTitle
                                 : (lastFetchedTitle != null ? lastFetchedTitle : videoId);
-                        int pct = (int) ((i + 1) * 100 / totalSongs);
-                        showNotification(context, playlistNotifId, "Playlist download",
-                                (i + 1) + "/" + totalSongs + " — " + displayTitle, pct, true);
+                        int pct = (int) ((state.completedIds.size()) * 100 / totalSongs);
+                        showNotification(context, playlistNotifId, plName,
+                                state.completedIds.size() + "/" + totalSongs + " — " + displayTitle, pct, true);
                     } catch (Exception e) {
-                        Log.e(TAG, "Failed to download: " + songTitle, e);
+                        Log.e(TAG, "Failed to download: " + videoId, e);
+                        if (isNetworkError(e)) {
+                            pauseForNetwork(context, plName);
+                            return;
+                        }
+                        // Non-network error — skip this song.
+                        failCount++;
+                        state.markCompleted(videoId); // Don't retry forever.
+                        Log.w(TAG, "Skipping failed song: " + videoId + " (total failures: " + failCount + ")");
                     }
                 }
 
-                // Create a Device files playlist with the downloaded songs.
-                showNotification(context, playlistNotifId, "Creating playlist...",
-                        lastFetchedPlaylistName != null ? lastFetchedPlaylistName : "Downloaded Songs", 95, true);
-
-                String plName = playlistName != null ? playlistName
-                        : (lastFetchedPlaylistName != null ? lastFetchedPlaylistName : "Downloaded Songs");
-                boolean created = SideloadedPlaylistCreator.createPlaylist(context, plName, playlistDownloadedFiles);
-                if (created) {
-                    showNotification(context, playlistNotifId, "Playlist created",
-                            plName + " — " + playlistDownloadedFiles.size() + " songs", 100, false);
-                } else {
-                    showNotification(context, playlistNotifId, "Download complete",
-                            songs.size() + " songs (playlist creation failed)", 100, false);
+                // Step 5: Check if all songs completed.
+                if (!state.isComplete()) {
+                    // Some songs failed (non-network errors). Keep state for manual retry.
+                    showNotification(context, playlistNotifId, plName,
+                            downloadedFiles.size() + "/" + totalSongs + " songs downloaded", 100, false);
+                    return;
                 }
+
+                DownloadState.clear();
+                cancelNotification(context, NOTIF_ID);
+                cancelNotification(context, playlistNotifId);
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                showNotification(context, playlistNotifId + 100, "Playlist complete ✓",
+                        plName + " — " + downloadedFiles.size() + " songs downloaded", 100, false);
+
             } catch (Exception e) {
                 Log.e(TAG, "downloadPlaylist error", e);
                 Context ctx = Utils.getContext();
-                if (ctx != null) showToast(ctx, "Playlist download failed: " + e.getMessage());
+                if (ctx != null) {
+                    if (isNetworkError(e)) {
+                        pauseForNetwork(ctx, "Playlist");
+                    } else {
+                        showToast(ctx, "Playlist download failed: " + e.getMessage());
+                    }
+                }
             }
-        }).start();
+        });
+    }
+
+    /**
+     * Resumes any incomplete downloads from a previous session.
+     * Called from init() on app startup.
+     */
+    private static volatile boolean resumeInProgress = false;
+
+    public static void resumePendingDownloads() {
+        if (resumeInProgress) return;
+
+        DownloadState state = DownloadState.load();
+        if (state == null) return;
+
+        resumeInProgress = true;
+        networkPaused = false;
+        resetQueue();
+        {
+            Context c = Utils.getContext();
+            if (c != null) cancelNotification(c, PAUSE_NOTIF_ID);
+        }
+
+        Log.d(TAG, "Resuming download: " + state.getPendingIds().size() + " pending");
+        {
+            Context c = Utils.getContext();
+            if (c != null) showToast(c, "Resuming download" +
+                    (state.playlistName != null ? ": " + state.playlistName : "..."));
+        }
+
+        // Handle single song resume.
+        if (state.isSingleSong) {
+            enqueue(() -> {
+                try {
+                    Context ctx = Utils.getContext();
+                    if (ctx == null) return;
+                    String videoId = state.getPendingIds().get(0);
+                    showNotification(ctx, NOTIF_ID, "Resuming download",
+                            state.playlistName != null ? state.playlistName : videoId, 0, true);
+                    downloadSongInternal(ctx, videoId, state.playlistName);
+                    String displayName = state.playlistName != null ? state.playlistName
+                            : (lastFetchedTitle != null ? lastFetchedTitle : videoId);
+                    showNotification(ctx, NOTIF_ID, "Download complete", displayName, 100, false);
+                    replayQueuedItems(state);
+                    DownloadState.clear();
+                    resumeInProgress = false;
+                } catch (Exception e) {
+                    Log.e(TAG, "Resume single song error", e);
+                    resumeInProgress = false;
+                    if (isNetworkError(e)) {
+                        Context c2 = Utils.getContext();
+                        if (c2 != null) pauseForNetwork(c2, state.playlistName != null ? state.playlistName : "Song");
+                    }
+                }
+            });
+            return;
+        }
+
+        // Re-enqueue playlist download with remaining songs.
+        final int playlistNotifId = nextPlaylistNotifId++;
+        enqueue(() -> {
+            try {
+                Context ctx = Utils.getContext();
+                if (ctx == null) return;
+
+                String plName = state.playlistName;
+                int totalSongs = state.videoIds.size();
+
+                showNotification(ctx, playlistNotifId, "Resuming: " + plName,
+                        state.completedIds.size() + "/" + totalSongs, 0, true);
+
+                // Tracks from before the interruption were already added incrementally.
+                // On resume, only new downloads get added to the playlist.
+
+                java.util.Map<String, Integer> retryCount = new java.util.HashMap<>();
+                for (String videoId : state.getPendingIds()) {
+                    int retries = retryCount.getOrDefault(videoId, 0);
+                    if (retries >= 3) {
+                        Log.w(TAG, "Skipping " + videoId + " after " + retries + " failures");
+                        state.markCompleted(videoId); // Skip permanently.
+                        continue;
+                    }
+                    try {
+                        File downloaded = downloadSongInternal(ctx, videoId, null);
+                        if (downloaded != null) {
+                            java.util.List<File> single = new java.util.ArrayList<>();
+                            single.add(downloaded);
+                            SideloadedPlaylistCreator.addTracksToPlaylist(ctx, plName, single);
+                        }
+                        cancelNotification(ctx, NOTIF_ID);
+                        state.markCompleted(videoId);
+
+                        String displayTitle = lastFetchedTitle != null ? lastFetchedTitle : videoId;
+                        int pct = (int) (state.completedIds.size() * 100 / totalSongs);
+                        showNotification(ctx, playlistNotifId, "Resuming: " + plName,
+                                state.completedIds.size() + "/" + totalSongs + " — " + displayTitle, pct, true);
+                    } catch (Exception e) {
+                        Log.e(TAG, "Resume failed for: " + videoId, e);
+                        if (isNetworkError(e)) {
+                            pauseForNetwork(ctx, plName);
+                            resumeInProgress = false;
+                            return;
+                        }
+                        // Non-network error — count retry, skip for now.
+                        retryCount.put(videoId, retries + 1);
+                        Log.w(TAG, "Song " + videoId + " failed (attempt " + (retries + 1) + "/3), skipping");
+                    }
+                }
+
+                Log.d(TAG, "Resume complete for " + plName + ": " + state.completedIds.size() + "/" + totalSongs);
+                cancelNotification(ctx, NOTIF_ID);
+                cancelNotification(ctx, playlistNotifId); // Clear the ongoing "Resuming" notification.
+                try { Thread.sleep(300); } catch (InterruptedException ignored) {}
+                showNotification(ctx, playlistNotifId + 100, "Playlist complete ✓",
+                        plName + " — " + state.completedIds.size() + " songs downloaded", 100, false);
+
+                replayQueuedItems(state);
+
+                DownloadState.clear();
+                resumeInProgress = false;
+            } catch (Exception e) {
+                Log.e(TAG, "resumePendingDownloads error", e);
+                resumeInProgress = false;
+            }
+        });
+    }
+
+    /**
+     * Replays queued items from persisted state.
+     */
+    private static void replayQueuedItems(DownloadState state) {
+        if (state.queuedItems.isEmpty()) return;
+
+        Log.d(TAG, "Replaying " + state.queuedItems.size() + " queued items");
+        for (DownloadState.QueueItem item : state.queuedItems) {
+            if ("song".equals(item.type)) {
+                downloadSong(item.id, item.name);
+            } else if ("playlist".equals(item.type)) {
+                downloadPlaylist(item.id, item.name);
+            }
+        }
     }
 
     /**
      * Fetches the list of video IDs and titles from a playlist via innertube browse API.
      * Returns list of [videoId, title] pairs.
      */
-    private static java.util.List<String[]> fetchPlaylistSongs(String playlistId) {
+    private static java.util.List<String[]> fetchPlaylistSongs(String playlistId) throws Exception {
         try {
             String url = YT_API_URL + "browse?prettyPrint=false";
             HttpURLConnection conn = (HttpURLConnection) new URL(url).openConnection();
@@ -220,6 +429,7 @@ public class MusicDownloadManager {
             return parsePlaylistResponse(resp);
         } catch (Exception e) {
             Log.e(TAG, "fetchPlaylistSongs error", e);
+            if (isNetworkError(e)) throw e; // Propagate network errors for retry.
             return null;
         }
     }
@@ -231,32 +441,47 @@ public class MusicDownloadManager {
         java.util.List<String[]> songs = new java.util.ArrayList<>();
 
         try {
-            // Navigate the response: contents → singleColumnBrowseResultsRenderer → tabs → ...
-            // → musicPlaylistShelfRenderer → contents → musicResponsiveListItemRenderer
-            String respStr = resp.toString();
-
-            // Simple approach: find all videoId patterns near title text.
-            // Search for "videoId":"XXXXXXXXXXX" patterns.
-            java.util.regex.Pattern vidPattern = java.util.regex.Pattern.compile(
-                    "\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"");
-            java.util.regex.Matcher matcher = vidPattern.matcher(respStr);
+            // Navigate: contents → twoColumnBrowseResultsRenderer → secondaryContents
+            //   → sectionListRenderer → contents[0] → musicPlaylistShelfRenderer → contents
+            JSONObject contents = resp.getJSONObject("contents");
+            JSONObject twoCol = contents.getJSONObject("twoColumnBrowseResultsRenderer");
+            JSONObject secondary = twoCol.getJSONObject("secondaryContents");
+            JSONArray sections = secondary.getJSONObject("sectionListRenderer").getJSONArray("contents");
+            JSONObject shelf = sections.getJSONObject(0).getJSONObject("musicPlaylistShelfRenderer");
+            JSONArray items = shelf.getJSONArray("contents");
 
             java.util.Set<String> seen = new java.util.LinkedHashSet<>();
-            while (matcher.find()) {
-                String vid = matcher.group(1);
-                if (!seen.contains(vid)) {
-                    seen.add(vid);
+            for (int i = 0; i < items.length(); i++) {
+                // Each item has playback endpoint with videoId.
+                String itemStr = items.getJSONObject(i).toString();
+                java.util.regex.Matcher m = java.util.regex.Pattern.compile(
+                        "\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"").matcher(itemStr);
+                if (m.find()) {
+                    String vid = m.group(1);
+                    if (seen.add(vid)) {
+                        songs.add(new String[]{vid, null});
+                    }
                 }
             }
 
-            // For each unique video ID, we'll get the title during download.
-            for (String vid : seen) {
-                songs.add(new String[]{vid, null}); // title fetched during download
-            }
-
-            Log.d(TAG, "Parsed " + songs.size() + " unique songs from playlist");
+            Log.d(TAG, "Parsed " + songs.size() + " songs from playlist shelf");
         } catch (Exception e) {
-            Log.e(TAG, "parsePlaylistResponse error", e);
+            // Fallback: search entire response for videoIds (less accurate).
+            Log.w(TAG, "Structured parse failed, using fallback: " + e.getMessage());
+            try {
+                String respStr = resp.toString();
+                java.util.regex.Pattern vidPattern = java.util.regex.Pattern.compile(
+                        "\"videoId\"\\s*:\\s*\"([A-Za-z0-9_-]{11})\"");
+                java.util.regex.Matcher matcher = vidPattern.matcher(respStr);
+                java.util.Set<String> seen = new java.util.LinkedHashSet<>();
+                while (matcher.find()) {
+                    String vid = matcher.group(1);
+                    if (seen.add(vid)) songs.add(new String[]{vid, null});
+                }
+                Log.d(TAG, "Fallback parsed " + songs.size() + " unique videoIds");
+            } catch (Exception e2) {
+                Log.e(TAG, "parsePlaylistResponse error", e2);
+            }
         }
 
         return songs;
@@ -272,6 +497,16 @@ public class MusicDownloadManager {
 
         String audioUrl = fetchAudioStreamUrl(videoId);
         if (audioUrl == null) {
+            // Check if we have network connectivity.
+            Context ctx = Utils.getContext();
+            if (ctx != null) {
+                android.net.ConnectivityManager cm = (android.net.ConnectivityManager)
+                        ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                android.net.NetworkInfo ni = cm != null ? cm.getActiveNetworkInfo() : null;
+                if (ni == null || !ni.isConnected()) {
+                    throw new java.net.SocketException("No network connection");
+                }
+            }
             throw new Exception("Could not get audio stream for: " + videoId);
         }
 
@@ -280,7 +515,8 @@ public class MusicDownloadManager {
             songTitle = lastFetchedTitle;
         }
 
-        String fileName = (songTitle != null ? sanitize(songTitle) : videoId) + ".m4a";
+        String ext = lastDownloadedFormat != null ? lastDownloadedFormat : "m4a";
+        String fileName = (songTitle != null ? sanitize(songTitle) : videoId) + "." + ext;
         File dir = new File(android.os.Environment.getExternalStoragePublicDirectory(
                 android.os.Environment.DIRECTORY_MUSIC), "ReVancedMusic");
         if (!dir.exists()) dir.mkdirs();
@@ -290,13 +526,110 @@ public class MusicDownloadManager {
 
         Mp4MetadataWriter.SongMetadata meta = Mp4MetadataWriter.parseDescription(
                 songTitle, lastFetchedArtist, lastFetchedDescription);
-        Mp4MetadataWriter.embedMetadata(out, meta, videoId);
 
+        Mp4MetadataWriter.embedMetadata(out, meta, videoId, lastFetchedThumbnailUrl);
+
+        String mimeType = "ogg".equals(lastDownloadedFormat) ? "audio/ogg" : "audio/mp4";
         MediaScannerConnection.scanFile(context,
-                new String[]{out.getAbsolutePath()}, new String[]{"audio/mp4"},
+                new String[]{out.getAbsolutePath()}, new String[]{mimeType},
                 (path, uri) -> Log.d(TAG, "MediaScanner indexed: " + path));
 
         return out;
+    }
+
+    /**
+     * Adds a download task to the queue. Runs sequentially — one at a time.
+     */
+    private static void enqueue(Runnable task) {
+        synchronized (queueLock) {
+            downloadQueue.add(task);
+            int queueSize = downloadQueue.size();
+            Log.d(TAG, "Enqueued task. Queue size: " + queueSize);
+            if (queueSize > 1) {
+                Context ctx = Utils.getContext();
+                if (ctx != null) {
+                    showToast(ctx, queueSize - 1 + " download(s) queued");
+                }
+            }
+            if (!isDownloading) {
+                isDownloading = true;
+                new Thread(MusicDownloadManager::processQueue).start();
+            }
+        }
+    }
+
+    /**
+     * Adds item to persistent queue for resume support.
+     */
+    private static void addToPersistedQueue(String type, String id, String name) {
+        Log.d(TAG, "Adding to persisted queue: " + type + " " + id + " " + name);
+        DownloadState state = DownloadState.load();
+        if (state == null) {
+            state = new DownloadState();
+        }
+        state.queuedItems.add(new DownloadState.QueueItem(type, id, name));
+        state.save();
+    }
+
+    /**
+     * Removes item from persistent queue after it starts processing.
+     */
+    private static void removeFromPersistedQueue(String id) {
+        Log.d(TAG, "Removing from persisted queue: " + id);
+        DownloadState state = DownloadState.load();
+        if (state == null) return;
+        state.queuedItems.removeIf(item -> item.id.equals(id));
+        state.save();
+    }
+
+    private static volatile boolean networkPaused = false;
+
+    private static void processQueue() {
+        while (true) {
+            if (networkPaused) {
+                Log.d(TAG, "Queue processor stopped — network paused. Remaining in queue: " + downloadQueue.size());
+                synchronized (queueLock) {
+                    isDownloading = false;
+                }
+                return;
+            }
+            Runnable task;
+            synchronized (queueLock) {
+                task = downloadQueue.poll();
+                if (task == null) {
+                    isDownloading = false;
+                    return;
+                }
+            }
+            try {
+                task.run();
+            } catch (Exception e) {
+                Log.e(TAG, "Queue task error", e);
+            }
+        }
+    }
+
+    /**
+     * Pauses the queue on network error. Called from download methods.
+     */
+    static void pauseForNetwork(Context context, String message) {
+        networkPaused = true;
+        cancelNotification(context, NOTIF_ID);
+        showNotification(context, PAUSE_NOTIF_ID, "Download paused",
+                message + " — Waiting for network...", -1, true);
+        Log.d(TAG, "Queue paused for network — will resume when available");
+    }
+
+    /**
+     * Resets the queue state — called before resume to avoid conflicts.
+     */
+    private static void resetQueue() {
+        synchronized (queueLock) {
+            int cleared = downloadQueue.size();
+            downloadQueue.clear();
+            isDownloading = false;
+            Log.d(TAG, "Queue reset. Cleared " + cleared + " tasks");
+        }
     }
 
     private static String fetchAudioStreamUrl(String videoId) {
@@ -307,16 +640,19 @@ public class MusicDownloadManager {
             ClientType.ANDROID_VR_1_43_32,
         };
 
+        Exception lastNetworkError = null;
         for (ClientType client : clients) {
             try {
                 String result = tryClient(client, videoId);
                 if (result != null) return result;
             } catch (Exception e) {
                 Log.d(TAG, "Client " + client.friendlyName + " failed: " + e.getMessage());
+                if (isNetworkError(e)) lastNetworkError = e;
             }
         }
 
         Log.e(TAG, "All clients failed for: " + videoId);
+        if (lastNetworkError != null) throw new RuntimeException(lastNetworkError); // Propagate network error.
         return null;
     }
 
@@ -402,32 +738,88 @@ public class MusicDownloadManager {
                 if (!a.isEmpty()) lastFetchedArtist = a;
                 String d = details.optString("shortDescription", "");
                 if (!d.isEmpty()) lastFetchedDescription = d;
+                // Try to get the highest resolution thumbnail URL from the response.
+                if (details.has("thumbnail")) {
+                    try {
+                        org.json.JSONArray thumbs = details.getJSONObject("thumbnail")
+                                .getJSONArray("thumbnails");
+                        String bestThumbUrl = null;
+                        int bestWidth = 0;
+                        for (int ti = 0; ti < thumbs.length(); ti++) {
+                            JSONObject thumb = thumbs.getJSONObject(ti);
+                            int tw = thumb.optInt("width", 0);
+                            if (tw > bestWidth) {
+                                bestWidth = tw;
+                                bestThumbUrl = thumb.optString("url", "");
+                            }
+                        }
+                        if (bestThumbUrl != null && !bestThumbUrl.isEmpty()) {
+                            lastFetchedThumbnailUrl = bestThumbUrl;
+                        }
+                    } catch (Exception ignored) {}
+                }
             } catch (Exception ignored) {}
         }
 
         JSONObject sd = resp.getJSONObject("streamingData");
 
-        // Find best audio-only stream.
+        // Find audio stream matching quality setting.
         if (sd.has("adaptiveFormats")) {
             JSONArray fmts = sd.getJSONArray("adaptiveFormats");
+            String quality = Settings.DOWNLOAD_QUALITY.get();
+
+            // Target format based on quality setting.
+            int targetMaxBitrate;
+            String targetMime;
+            switch (quality) {
+                case "LOW":
+                    targetMaxBitrate = 55000;
+                    targetMime = "audio/mp4";
+                    lastDownloadedFormat = "m4a";
+                    break;
+                default: // MEDIUM
+                    targetMaxBitrate = 140000;
+                    targetMime = "audio/mp4";
+                    lastDownloadedFormat = "m4a";
+                    break;
+            }
+
             String bestUrl = null;
             int bestBitrate = 0;
 
             for (int i = 0; i < fmts.length(); i++) {
                 JSONObject fmt = fmts.getJSONObject(i);
                 String mime = fmt.optString("mimeType", "");
-                if (!mime.startsWith("audio/")) continue;
+                if (!mime.startsWith(targetMime)) continue;
 
                 int bitrate = fmt.optInt("bitrate", 0);
                 String fmtUrl = fmt.optString("url", "");
-                if (!fmtUrl.isEmpty() && bitrate > bestBitrate) {
+                if (fmtUrl.isEmpty()) continue;
+
+                if (bitrate <= targetMaxBitrate && bitrate > bestBitrate) {
                     bestBitrate = bitrate;
                     bestUrl = fmtUrl;
                 }
             }
 
+            // Fallback: if target mime not found, try any audio format.
+            if (bestUrl == null) {
+                for (int i = 0; i < fmts.length(); i++) {
+                    JSONObject fmt = fmts.getJSONObject(i);
+                    String mime = fmt.optString("mimeType", "");
+                    if (!mime.startsWith("audio/")) continue;
+                    String fmtUrl = fmt.optString("url", "");
+                    if (!fmtUrl.isEmpty()) {
+                        bestUrl = fmtUrl;
+                        bestBitrate = fmt.optInt("bitrate", 0);
+                        lastDownloadedFormat = mime.contains("mp4") ? "m4a" : "ogg";
+                        break;
+                    }
+                }
+            }
+
             if (bestUrl != null) {
-                Log.d(TAG, client.friendlyName + ": found audio, bitrate=" + bestBitrate);
+                Log.d(TAG, client.friendlyName + ": found audio, quality=" + quality + " bitrate=" + bestBitrate);
                 return bestUrl;
             }
         }
@@ -534,6 +926,21 @@ public class MusicDownloadManager {
             NotificationManager nm = (NotificationManager) ctx.getSystemService(Context.NOTIFICATION_SERVICE);
             if (nm != null) nm.cancel(id);
         } catch (Exception ignored) {}
+    }
+
+    private static boolean isNetworkError(Throwable e) {
+        if (e instanceof java.net.UnknownHostException) return true;
+        if (e instanceof java.net.SocketException) return true;
+        if (e instanceof java.net.SocketTimeoutException) return true;
+        if (e instanceof javax.net.ssl.SSLException) return true;
+        if (e instanceof java.net.ConnectException) return true;
+        String msg = e.getMessage();
+        if (msg != null && (msg.contains("network") || msg.contains("connection") ||
+                msg.contains("abort") || msg.contains("reset") || msg.contains("refused"))) {
+            return true;
+        }
+        if (e.getCause() != null && e.getCause() != e) return isNetworkError(e.getCause());
+        return false;
     }
 
     private static String sanitize(String name) {

@@ -675,4 +675,16 @@
             </string-array>
         </patch>
     </app>
+    <app id="music">
+        <patch id="misc.offline.enableOfflineDownloadsPatch">
+            <string-array name="revanced_music_download_quality_entries">
+                <item>Low (~50kbps)</item>
+                <item>Medium (~128kbps)</item>
+            </string-array>
+            <string-array name="revanced_music_download_quality_entry_values">
+                <item>LOW</item>
+                <item>MEDIUM</item>
+            </string-array>
+        </patch>
+    </app>
 </resources>

@@ -44,6 +44,7 @@ public class SideloadedPlaylistCreator {
             }
 
             SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+            db.enableWriteAheadLogging(); // Match the app's WAL mode.
 
             // Ensure tables exist.
             db.execSQL("CREATE TABLE IF NOT EXISTS music_sideloaded_playlist (" +
@@ -92,6 +93,79 @@ public class SideloadedPlaylistCreator {
             return position > 0;
         } catch (Exception e) {
             Log.e(TAG, "createPlaylist error", e);
+            return false;
+        }
+    }
+
+    /**
+     * Adds tracks to an existing playlist by name.
+     */
+    public static boolean addTracksToPlaylist(Context context, String playlistName, List<File> audioFiles) {
+        try {
+            File dbFile = context.getDatabasePath(DB_NAME);
+            if (!dbFile.exists()) return false;
+
+            SQLiteDatabase db = SQLiteDatabase.openOrCreateDatabase(dbFile, null);
+            db.enableWriteAheadLogging();
+
+            // Ensure tables exist (in case DB was just created).
+            db.execSQL("CREATE TABLE IF NOT EXISTS music_sideloaded_playlist (" +
+                    "id INTEGER PRIMARY KEY AUTOINCREMENT, title TEXT NOT NULL)");
+            db.execSQL("CREATE TABLE IF NOT EXISTS music_sideloaded_playlist_track (" +
+                    "playlist_track_pair_id INTEGER PRIMARY KEY AUTOINCREMENT, " +
+                    "playlist_id INTEGER NOT NULL, audio_media_id INTEGER NOT NULL, " +
+                    "position INTEGER, FOREIGN KEY(playlist_id) REFERENCES music_sideloaded_playlist(id) ON DELETE CASCADE)");
+
+            // Find playlist by name.
+            Cursor cursor = db.rawQuery(
+                    "SELECT id FROM music_sideloaded_playlist WHERE title = ? ORDER BY id DESC LIMIT 1",
+                    new String[]{playlistName});
+
+            long playlistId = -1;
+            if (cursor != null && cursor.moveToFirst()) {
+                playlistId = cursor.getLong(0);
+                cursor.close();
+            }
+            if (cursor != null) cursor.close();
+
+            if (playlistId < 0) {
+                // Playlist doesn't exist (e.g. after reinstall) — create it.
+                Log.d(TAG, "Playlist not found, creating: " + playlistName);
+                ContentValues playlistValues = new ContentValues();
+                playlistValues.put("title", playlistName);
+                playlistId = db.insert("music_sideloaded_playlist", null, playlistValues);
+                if (playlistId < 0) {
+                    Log.e(TAG, "Failed to create playlist: " + playlistName);
+                    db.close();
+                    return false;
+                }
+            }
+
+            // Get current max position.
+            Cursor posCursor = db.rawQuery(
+                    "SELECT MAX(position) FROM music_sideloaded_playlist_track WHERE playlist_id = ?",
+                    new String[]{String.valueOf(playlistId)});
+            int position = 0;
+            if (posCursor != null && posCursor.moveToFirst()) {
+                position = posCursor.getInt(0) + 1;
+            }
+            if (posCursor != null) posCursor.close();
+
+            for (File file : audioFiles) {
+                long mediaId = getMediaStoreId(context, file);
+                if (mediaId < 0) continue;
+
+                ContentValues trackValues = new ContentValues();
+                trackValues.put("playlist_id", playlistId);
+                trackValues.put("audio_media_id", mediaId);
+                trackValues.put("position", position++);
+                db.insert("music_sideloaded_playlist_track", null, trackValues);
+            }
+
+            db.close();
+            return true;
+        } catch (Exception e) {
+            Log.e(TAG, "addTracksToPlaylist error", e);
             return false;
         }
     }

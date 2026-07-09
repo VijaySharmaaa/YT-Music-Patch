@@ -35,6 +35,7 @@ public class Settings extends YouTubeAndMusicSettings {
 
     // Offline
     public static final BooleanSetting ENABLE_OFFLINE_DOWNLOADS = new BooleanSetting("revanced_music_enable_offline_downloads", TRUE, true);
+    public static final app.revanced.extension.shared.settings.StringSetting DOWNLOAD_QUALITY = new app.revanced.extension.shared.settings.StringSetting("revanced_music_download_quality", "MEDIUM");
 
     // Miscellaneous
     public static final EnumSetting<ClientType> SPOOF_VIDEO_STREAMS_CLIENT_TYPE = new EnumSetting<>("revanced_spoof_video_streams_client_type",
